@@ -161,6 +161,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	config.AddExtensionOption("quack_fetch_batch_chunks", "Maximum number of DataChunks returned per FETCH response",
 	                          LogicalType::UBIGINT, Value::UBIGINT(12));
+	config.AddExtensionOption("quack_result_max_bytes",
+	                          "Maximum cumulative serialized result bytes across PREPARE and FETCH (0 = unlimited)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8ULL * 1024ULL * 1024ULL), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_execution_timeout",
+	                          "Maximum active execution seconds across PREPARE and FETCH (0 = unlimited)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(30), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("quack_result_lease",
+	                          "Seconds an idle result is retained before reclamation (0 = never)", LogicalType::UBIGINT,
+	                          Value::UBIGINT(300), nullptr, SetScope::GLOBAL);
 
 	// Process-wide fallback anchor for whoami().uptime when whoami_started_at isn't set.
 	// Stored as BIGINT epoch-microseconds to stay TZ-invariant regardless of ICU state.

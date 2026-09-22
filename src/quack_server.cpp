@@ -9,6 +9,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/storage/temporary_file_manager.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 
 #include "quack_server.hpp"
 #include "quack_message.hpp"
@@ -16,6 +17,156 @@
 #include "quack_storage.hpp"
 
 namespace duckdb {
+namespace {
+
+static int64_t SteadyNowMicros() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+static bool ElapsedAtLeastSeconds(int64_t started_at_us, idx_t elapsed_us, idx_t seconds) {
+	if (seconds == 0) {
+		return false;
+	}
+	auto now = SteadyNowMicros();
+	auto running_us = now > started_at_us ? NumericCast<idx_t>(now - started_at_us) : 0;
+	return elapsed_us + running_us >= seconds * 1000000ULL;
+}
+
+static idx_t GetQuackUBigintSetting(DatabaseInstance &db, const string &name, idx_t fallback) {
+	Value setting;
+	if (!DBConfig::GetConfig(db).TryGetCurrentSetting(name, setting)) {
+		return fallback;
+	}
+	return setting.GetValue<uint64_t>();
+}
+
+static idx_t SerializedMessageBytes(const QuackMessage &message) {
+	MemoryStream stream;
+	message.ToMemoryStream(stream);
+	return stream.GetPosition();
+}
+
+static bool CloseResult(QuackConnection &connection, const shared_ptr<QuackResultLimits> &expected = nullptr) {
+	std::lock_guard<std::mutex> guard(connection.result_limits_mutex);
+	if (expected && connection.result_limits != expected) {
+		return false;
+	}
+	if (connection.result_limits) {
+		connection.result_limits->Close();
+	}
+	connection.duckdb_query_result.reset();
+	connection.result_limits.reset();
+	connection.result_open = false;
+	return true;
+}
+
+class ExecutionScope {
+public:
+	explicit ExecutionScope(shared_ptr<QuackResultLimits> limits_p) : limits(std::move(limits_p)) {
+		active = limits->BeginExecution();
+	}
+
+	~ExecutionScope() {
+		if (active) {
+			limits->EndExecution();
+		}
+	}
+
+	bool Active() const {
+		return active;
+	}
+
+private:
+	shared_ptr<QuackResultLimits> limits;
+	bool active = false;
+};
+
+} // namespace
+
+QuackResultLimits::QuackResultLimits(idx_t result_max_bytes_p, idx_t execution_timeout_seconds_p,
+                                     idx_t result_lease_seconds_p)
+    : result_max_bytes(result_max_bytes_p), execution_timeout_seconds(execution_timeout_seconds_p),
+      result_lease_seconds(result_lease_seconds_p) {
+	Touch();
+}
+
+bool QuackResultLimits::BeginExecution() {
+	if (!IsOpen() || ExecutionExpired()) {
+		return false;
+	}
+	execution_started_at_us.store(SteadyNowMicros(), std::memory_order_release);
+	return true;
+}
+
+void QuackResultLimits::EndExecution() {
+	auto started_at_us = execution_started_at_us.exchange(0, std::memory_order_acq_rel);
+	if (started_at_us == 0) {
+		return;
+	}
+	auto now = SteadyNowMicros();
+	if (now > started_at_us) {
+		execution_elapsed_us.fetch_add(NumericCast<idx_t>(now - started_at_us), std::memory_order_acq_rel);
+	}
+	ExecutionExpired();
+}
+
+bool QuackResultLimits::ExecutionExpired() const {
+	if (execution_timeout_seconds == 0) {
+		return false;
+	}
+	if (execution_expired.load(std::memory_order_acquire)) {
+		return true;
+	}
+	auto started_at_us = execution_started_at_us.load(std::memory_order_acquire);
+	if (started_at_us != 0 &&
+	    ElapsedAtLeastSeconds(started_at_us, execution_elapsed_us.load(std::memory_order_acquire),
+	                          execution_timeout_seconds)) {
+		execution_expired.store(true, std::memory_order_release);
+		return true;
+	}
+	return execution_elapsed_us.load(std::memory_order_acquire) >= execution_timeout_seconds * 1000000ULL;
+}
+
+bool QuackResultLimits::LeaseExpired() const {
+	if (result_lease_seconds == 0 || IsExecuting() || !IsOpen()) {
+		return false;
+	}
+	return ElapsedAtLeastSeconds(last_activity_at_us.load(std::memory_order_acquire), 0, result_lease_seconds);
+}
+
+bool QuackResultLimits::TryAccountSerializedBytes(idx_t bytes) {
+	if (result_max_bytes == 0) {
+		return true;
+	}
+	auto accounted = serialized_bytes.load(std::memory_order_acquire);
+	while (true) {
+		if (accounted > result_max_bytes || bytes > result_max_bytes - accounted) {
+			return false;
+		}
+		if (serialized_bytes.compare_exchange_weak(accounted, accounted + bytes, std::memory_order_acq_rel,
+		                                            std::memory_order_acquire)) {
+			return true;
+		}
+	}
+}
+
+void QuackResultLimits::Touch() {
+	last_activity_at_us.store(SteadyNowMicros(), std::memory_order_release);
+}
+
+void QuackResultLimits::Close() {
+	open.store(false, std::memory_order_release);
+}
+
+bool QuackResultLimits::IsOpen() const {
+	return open.load(std::memory_order_acquire);
+}
+
+bool QuackResultLimits::IsExecuting() const {
+	return execution_started_at_us.load(std::memory_order_acquire) != 0;
+}
+
 QuackConnection::QuackConnection(string session_id_p) : session_id(std::move(session_id_p)) {
 }
 
@@ -31,6 +182,7 @@ void QuackServer::ValidateToken(const string &token) {
 QuackServer::QuackServer(ClientContext &context_p, const QuackUri &uri_p, const string &token_p)
     : db_ptr(context_p.db), uri(uri_p), token(token_p) {
 	ValidateToken(token);
+	StartLifecycleWorker();
 }
 
 string QuackServer::TokenFromSecret(ClientContext &context, const QuackUri &uri) {
@@ -47,6 +199,68 @@ string QuackServer::TokenFromSecret(ClientContext &context, const QuackUri &uri)
 }
 
 QuackServer::~QuackServer() {
+	StopLifecycleWorker();
+}
+
+void QuackServer::StartLifecycleWorker() {
+	lifecycle_worker = std::thread(&QuackServer::LifecycleWorkerMain, this);
+}
+
+void QuackServer::StopLifecycleWorker() {
+	{
+		std::lock_guard<std::mutex> guard(lifecycle_worker_mutex);
+		lifecycle_worker_stop = true;
+	}
+	lifecycle_worker_cv.notify_all();
+	if (lifecycle_worker.joinable()) {
+		lifecycle_worker.join();
+	}
+}
+
+void QuackServer::LifecycleWorkerMain() {
+	std::unique_lock<std::mutex> lock(lifecycle_worker_mutex);
+	while (!lifecycle_worker_cv.wait_for(lock, std::chrono::milliseconds(100), [this] { return lifecycle_worker_stop; })) {
+		lock.unlock();
+		try {
+			SweepResultLimits();
+		} catch (...) {
+			// The watchdog must not bring down the host process.
+		}
+		lock.lock();
+	}
+}
+
+void QuackServer::SweepResultLimits() {
+	vector<shared_ptr<QuackConnection>> connections;
+	{
+		std::lock_guard<std::mutex> lock(active_connections_mutex);
+		connections.reserve(active_connections.size());
+		for (auto &entry : active_connections) {
+			connections.push_back(entry.second);
+		}
+	}
+	for (auto &connection : connections) {
+		shared_ptr<QuackResultLimits> limits;
+		{
+			std::lock_guard<std::mutex> lock(connection->result_limits_mutex);
+			limits = connection->result_limits;
+		}
+		if (!limits || !limits->IsOpen()) {
+			continue;
+		}
+		if (limits->ExecutionExpired() && limits->IsExecuting()) {
+			// The active SendQuery/Fetch owns connection.lock, so interrupt without waiting for it.
+			connection->duckdb_connection->Interrupt();
+			continue;
+		}
+		if (limits->LeaseExpired()) {
+			std::unique_lock<std::mutex> lock(connection->lock);
+			if (limits->LeaseExpired() && CloseResult(*connection, limits)) {
+				connection->query_state = QuackQueryState::CANCELLED;
+				connection->sql_query = "";
+			}
+		}
+	}
 }
 
 vector<QuackConnectionSnapshot> QuackServer::GetActiveConnectionSnap() {
@@ -323,22 +537,48 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		                                                                         : prepare_request_message.Query();
 
 		std::unique_lock<std::mutex> lock(connection.lock);
-		connection.duckdb_query_result.reset();
+		CloseResult(connection);
 		connection.sql_query = prepare_request_message.Query();
 		connection.query_state = QuackQueryState::ACTIVE;
 		connection.query_started_at = Timestamp::GetCurrentTimestamp();
-
+		connection.result_uuid = UUID::GenerateRandomUUID();
+		connection.result_open = true;
+		shared_ptr<QuackResultLimits> limits = make_shared_ptr<QuackResultLimits>(
+		    GetQuackUBigintSetting(db, "quack_result_max_bytes", 8ULL * 1024ULL * 1024ULL),
+		    GetQuackUBigintSetting(db, "quack_execution_timeout", 30),
+		    GetQuackUBigintSetting(db, "quack_result_lease", 300));
 		{
-			auto query_result = connection.duckdb_connection->SendQuery(effective_sql);
-			if (query_result->HasError()) {
-				// TODO; instead of cancelled, add an ERROR state
+			std::lock_guard<std::mutex> guard(connection.result_limits_mutex);
+			connection.result_limits = limits;
+		}
+
+		unique_ptr<QueryResult> query_result;
+		{
+			ExecutionScope execution(limits);
+			if (!execution.Active()) {
+				CloseResult(connection, limits);
 				connection.query_state = QuackQueryState::CANCELLED;
 				connection.sql_query = "";
+				return make_uniq<ErrorResponse>("Result execution time limit expired");
+			}
+			connection.duckdb_connection->context->ClearInterrupt();
+			query_result = connection.duckdb_connection->SendQuery(effective_sql);
+			if (query_result->HasError()) {
+				if (limits->ExecutionExpired()) {
+					CloseResult(connection, limits);
+					connection.query_state = QuackQueryState::CANCELLED;
+					connection.sql_query = "";
+					return make_uniq<ErrorResponse>("Result execution time limit expired");
+				}
+				connection.query_state = QuackQueryState::CANCELLED;
+				connection.sql_query = "";
+				CloseResult(connection, limits);
 				return make_uniq<ErrorResponse>(query_result->GetErrorObject());
 			}
 			if (query_result->names.empty()) {
 				connection.query_state = QuackQueryState::CANCELLED;
 				connection.sql_query = "";
+				CloseResult(connection, limits);
 				return make_uniq<ErrorResponse>("Query did not return any columns");
 			}
 
@@ -347,30 +587,54 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		// Fresh query → restart batch numbering. Clients' local state is re-initialized on
 		// a new PREPARE, so indices start at 0 again.
 		connection.next_batch_index = 1;
-		// generate a random UUID to uniquely identify the result
-		connection.result_uuid = UUID::GenerateRandomUUID();
 
-		Value max_chunks_val;
-		DBConfig::GetConfig(db).TryGetCurrentSetting("quack_fetch_batch_chunks", max_chunks_val);
-		auto max_chunks_per_batch = max_chunks_val.GetValue<uint64_t>();
+		auto max_chunks_per_batch = GetQuackUBigintSetting(db, "quack_fetch_batch_chunks", 12);
 
 		auto names = connection.duckdb_query_result->names;
 		auto types = connection.duckdb_query_result->types;
 
-		auto results = CreateBatch(Allocator::Get(db), connection.duckdb_query_result, max_chunks_per_batch);
+		vector<unique_ptr<DataChunkWrapper>> results;
+		{
+			ExecutionScope execution(limits);
+			if (!execution.Active()) {
+				CloseResult(connection, limits);
+				connection.query_state = QuackQueryState::CANCELLED;
+				connection.sql_query = "";
+				return make_uniq<ErrorResponse>("Result execution time limit expired");
+			}
+			results = CreateBatch(Allocator::Get(db), connection.duckdb_query_result, max_chunks_per_batch);
+		}
+		if (limits->ExecutionExpired()) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result execution time limit expired");
+		}
 		if (connection.duckdb_query_result && connection.duckdb_query_result->HasError()) {
 			D_ASSERT(results.empty());
 
 			auto error_message = connection.duckdb_query_result->GetErrorObject();
-			connection.duckdb_query_result.reset();
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
 			return make_uniq<ErrorResponse>(std::move(error_message));
 		}
-		auto needs_more_fetch = results.size() == max_chunks_per_batch;
+		auto needs_more_fetch = connection.duckdb_query_result != nullptr;
+		auto response = make_uniq<PrepareResponseMessage>(types, names, std::move(results), needs_more_fetch,
+		                                                  connection.result_uuid);
+		if (!limits->TryAccountSerializedBytes(SerializedMessageBytes(*response))) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result exceeds quack_result_max_bytes (%llu bytes)",
+		                                limits->result_max_bytes);
+		}
+		limits->Touch();
 		if (!needs_more_fetch) {
 			connection.query_state = QuackQueryState::FINISHED;
+			CloseResult(connection, limits);
 		}
-		return make_uniq<PrepareResponseMessage>(types, names, std::move(results), needs_more_fetch,
-		                                         connection.result_uuid);
+		return response;
 	}
 
 	case MessageType::FETCH_REQUEST: {
@@ -378,32 +642,75 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		auto &connection = *connection_p;
 		std::unique_lock<std::mutex> lock(connection.lock);
 
-		if (connection.result_uuid != fetch_request_message.uuid) {
+		shared_ptr<QuackResultLimits> limits;
+		{
+			std::lock_guard<std::mutex> guard(connection.result_limits_mutex);
+			limits = connection.result_limits;
+		}
+		if (!connection.result_open || !limits || !limits->IsOpen() || connection.result_uuid != fetch_request_message.uuid) {
 			return make_uniq<ErrorResponse>("Result has been closed");
 		}
-		if (!connection.duckdb_query_result) {
-			return make_uniq<FetchResponseMessage>();
+		if (limits->ExecutionExpired()) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result execution time limit expired");
+		}
+		if (limits->LeaseExpired()) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result lease expired");
 		}
 		if (connection.duckdb_query_result->HasError()) {
-			return make_uniq<ErrorResponse>(connection.duckdb_query_result->GetErrorObject());
+			auto error_message = connection.duckdb_query_result->GetErrorObject();
+			CloseResult(connection, limits);
+			return make_uniq<ErrorResponse>(std::move(error_message));
 		}
 
-		Value max_chunks_val;
-		DBConfig::GetConfig(db).TryGetCurrentSetting("quack_fetch_batch_chunks", max_chunks_val);
-		auto max_chunks_per_batch = max_chunks_val.GetValue<uint64_t>();
+		auto max_chunks_per_batch = GetQuackUBigintSetting(db, "quack_fetch_batch_chunks", 12);
 
-		auto results = CreateBatch(Allocator::Get(db), connection.duckdb_query_result, max_chunks_per_batch);
+		vector<unique_ptr<DataChunkWrapper>> results;
+		{
+			ExecutionScope execution(limits);
+			if (!execution.Active()) {
+				CloseResult(connection, limits);
+				connection.query_state = QuackQueryState::CANCELLED;
+				connection.sql_query = "";
+				return make_uniq<ErrorResponse>("Result execution time limit expired");
+			}
+			results = CreateBatch(Allocator::Get(db), connection.duckdb_query_result, max_chunks_per_batch);
+		}
+		if (limits->ExecutionExpired()) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result execution time limit expired");
+		}
 		if (connection.duckdb_query_result && connection.duckdb_query_result->HasError()) { // TODO this is duplicated
 			D_ASSERT(results.empty());
 			auto error_message = connection.duckdb_query_result->GetErrorObject();
-			connection.duckdb_query_result.reset();
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
 			return make_uniq<ErrorResponse>(std::move(error_message));
 		}
 		auto assigned_batch_index = connection.next_batch_index++;
-		if (results.size() < max_chunks_per_batch) {
-			connection.query_state = QuackQueryState::FINISHED;
+		auto needs_more_fetch = connection.duckdb_query_result != nullptr;
+		auto response = make_uniq<FetchResponseMessage>(std::move(results), optional_idx(assigned_batch_index));
+		if (!limits->TryAccountSerializedBytes(SerializedMessageBytes(*response))) {
+			CloseResult(connection, limits);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.sql_query = "";
+			return make_uniq<ErrorResponse>("Result exceeds quack_result_max_bytes (%llu bytes)",
+			                                limits->result_max_bytes);
 		}
-		return make_uniq<FetchResponseMessage>(std::move(results), optional_idx(assigned_batch_index));
+		limits->Touch();
+		if (!needs_more_fetch) {
+			connection.query_state = QuackQueryState::FINISHED;
+			CloseResult(connection, limits);
+		}
+		return response;
 	}
 
 	case MessageType::APPEND_REQUEST: {

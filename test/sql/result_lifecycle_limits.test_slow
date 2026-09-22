@@ -1,0 +1,40 @@
+# name: test/sql/result_lifecycle_limits.test_slow
+# description: result execution and serialized-byte limits are owned by the Quack server
+# group: [sql]
+
+require quack
+
+require httpfs
+
+set ignore_error_messages __none__
+
+statement ok con1
+CALL quack_serve('quack:localhost', token='asdf');
+
+# The watchdog interrupts a PREPARE that is still executing, rather than relying on the HTTP timeout.
+statement ok con1
+SET GLOBAL quack_execution_timeout=1;
+
+statement error
+FROM quack_query('quack:localhost', 'SELECT sleep_ms(1500)', token='asdf');
+----
+Result execution time limit expired
+
+# Count the serialized response, not rows or batches: this must fail before a 4 KiB value can be
+# returned, even though it is the first (and only) batch.
+statement ok con1
+SET GLOBAL quack_execution_timeout=0;
+
+statement ok con1
+SET GLOBAL quack_result_max_bytes=512;
+
+statement error
+FROM quack_query('quack:localhost', $$SELECT repeat('x', 4096)$$, token='asdf');
+----
+Result exceeds quack_result_max_bytes
+
+statement ok con1
+SET GLOBAL quack_result_max_bytes=8388608;
+
+statement ok con1
+CALL quack_stop('quack:localhost');

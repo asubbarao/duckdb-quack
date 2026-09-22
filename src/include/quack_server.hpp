@@ -1,7 +1,9 @@
 #pragma once
 
+#include <condition_variable>
 #include <thread>
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 
@@ -22,17 +24,50 @@ class EncryptionState;
 
 enum class QuackQueryState : uint8_t { IDLE, ACTIVE, FINISHED, CANCELLED };
 
+//! Per-result lifecycle. Only SendQuery and Fetch call BeginExecution, so idle time between
+//! valid FETCH requests never consumes the execution budget.
+struct QuackResultLimits {
+	QuackResultLimits(idx_t result_max_bytes_p, idx_t execution_timeout_seconds_p, idx_t result_lease_seconds_p);
+
+	bool BeginExecution();
+	void EndExecution();
+	bool ExecutionExpired() const;
+	bool LeaseExpired() const;
+	bool TryAccountSerializedBytes(idx_t bytes);
+	void Touch();
+	void Close();
+	bool IsOpen() const;
+	bool IsExecuting() const;
+
+	const idx_t result_max_bytes;
+	const idx_t execution_timeout_seconds;
+	const idx_t result_lease_seconds;
+	atomic<idx_t> serialized_bytes {0};
+
+private:
+	atomic<idx_t> execution_elapsed_us {0};
+	atomic<int64_t> execution_started_at_us {0};
+	atomic<int64_t> last_activity_at_us {0};
+	mutable atomic<bool> execution_expired {false};
+	atomic<bool> open {true};
+};
+
 struct QuackConnection {
 	explicit QuackConnection(string session_id_p);
 	~QuackConnection();
 
 	mutex lock;
+	//! Lets the watchdog retain a result lifecycle while an active request holds lock in DuckDB.
+	mutex result_limits_mutex;
 	unique_ptr<Connection> duckdb_connection;
 	unique_ptr<QueryResult> duckdb_query_result;
 	//! Monotonic counter assigned per FETCH batch — enables order-preserving parallel scans on
 	idx_t next_batch_index = 1;
 	//! Current result UUID
 	hugeint_t result_uuid;
+	//! Exhausted, expired, and rejected results are closed permanently.
+	bool result_open = false;
+	shared_ptr<QuackResultLimits> result_limits;
 	string session_id;
 	string sql_query;
 	QuackQueryState query_state = QuackQueryState::IDLE;
@@ -85,6 +120,8 @@ public:
 	static string TokenFromSecret(ClientContext &context, const QuackUri &uri);
 
 	vector<QuackConnectionSnapshot> GetActiveConnectionSnap();
+	//! Runs from a server-owned timer to interrupt active work and reclaim idle results.
+	void SweepResultLimits();
 
 	const string &Token() {
 		return token;
@@ -115,8 +152,16 @@ protected:
 	shared_ptr<EncryptionState> session_id_rng;
 
 private:
+	void StartLifecycleWorker();
+	void StopLifecycleWorker();
+	void LifecycleWorkerMain();
+
 	QuackUri uri;
 	string token;
+	mutex lifecycle_worker_mutex;
+	std::condition_variable lifecycle_worker_cv;
+	bool lifecycle_worker_stop = false;
+	std::thread lifecycle_worker;
 };
 
 class HttpQuackServer : public QuackServer {
