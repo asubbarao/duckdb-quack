@@ -13,6 +13,7 @@
 
 #include "quack_result_cache.hpp"
 #include "quack_uri.hpp"
+#include "quack_periodic_worker.hpp"
 
 #include "httplib.hpp" // TODO forward declare
 
@@ -170,6 +171,9 @@ protected:
 	unique_ptr<QuackMessage> DispatchMessage(MemoryStream &read_stream);
 	//! Drops caches idle past quack_result_ttl
 	void SweepExpiredCaches(DatabaseInstance &db);
+	//! Enforces an in-flight result's execution budget and abandoned-result lease, independent of
+	//! HTTP socket timeout/keep-alive and connection heartbeat leases.
+	void SweepExpiredResults();
 	//! Give `connection` its expiry-queue slot when its cache is created; caller must hold connection.lock.
 	void RegisterCacheForExpiry(QuackConnection &connection);
 	unique_ptr<QuackMessage> HandleMessageInternal(DatabaseInstance &db, QuackMessage &received_message,
@@ -197,6 +201,8 @@ private:
 	string token;
 	//! Per-server random key that seeds the HMAC for client_id_hash.
 	string server_hmac_key;
+	//! One server-wide timer wakes expired statements even when no client sends another HTTP request.
+	QuackPeriodicWorker lifecycle_worker;
 };
 
 class HttpQuackServer : public QuackServer {

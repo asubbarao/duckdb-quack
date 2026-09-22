@@ -230,6 +230,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "executor blocks when the client falls this far behind",
 	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_FETCH_PRODUCER_BUFFER_BYTES_DEFAULT));
 
+	config.AddExtensionOption("quack_result_max_bytes",
+	                          "Maximum cumulative serialized result bytes across PREPARE and FETCH "
+	                          "(0 = unlimited)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8ULL * 1024ULL * 1024ULL), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_execution_timeout",
+	                          "Maximum active execution seconds for one result across PREPARE and FETCH "
+	                          "(0 = unlimited); interrupts expired statements",
+	                          LogicalType::UBIGINT, Value::UBIGINT(30), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("quack_result_lease",
+	                          "Seconds an unconsumed result may remain idle before its state is reclaimed "
+	                          "(0 = never); distinct from socket and heartbeat timeouts",
+	                          LogicalType::UBIGINT, Value::UBIGINT(300), nullptr, SetScope::GLOBAL);
+
 	config.AddExtensionOption("quack_server_max_connections",
 	                          "Maximum concurrent connections the RPC server accepts; beyond this new "
 	                          "connections are refused",

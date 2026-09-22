@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
+#include "duckdb/common/chrono.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 
@@ -36,6 +38,21 @@ using QuackFetchPayloadBuffer = QuackClaimBuffer<QuackFetchPayload>;
 //! Server state for one client-facing result. The fetch collector fills the claim buffer with sealed
 //! payloads, out of order and under a byte limit. The FETCH handlers drain it.
 struct QuackResultStream {
+	QuackResultStream(idx_t result_max_bytes_p, idx_t execution_timeout_seconds_p, idx_t result_lease_seconds_p)
+	    : result_max_bytes(result_max_bytes_p), execution_timeout_seconds(execution_timeout_seconds_p),
+	      result_lease_seconds(result_lease_seconds_p), started_at_us(SteadyNowMicros()),
+	      last_activity_at_us(started_at_us) {
+	}
+
+	//! Account the bytes emitted by each serialized DataChunk. This is deliberately on the producer
+	//! path: a result that spans many FETCHes cannot evade the limit by keeping individual batches small.
+	bool TryAccountSerializedBytes(idx_t bytes);
+	//! PREPARE and every valid FETCH renew this result lease. It is intentionally unrelated to socket
+	//! keep-alives and to the connection heartbeat lease.
+	void Touch();
+	bool ExecutionExpired() const;
+	bool LeaseExpired() const;
+
 	QuackFetchPayloadBuffer buffer;
 
 	void SignalBound(vector<LogicalType> types_p, vector<string> names_p) {
@@ -82,6 +99,14 @@ struct QuackResultStream {
 	//! The dense batches the producer emitted. The terminal response carries it, so a short stream
 	//! fails instead of truncating.
 	optional_idx announced_total;
+	//! Result lifecycle limits are captured at PREPARE, so one result has one stable budget even if
+	//! a global setting changes while it is being fetched.
+	const idx_t result_max_bytes;
+	const idx_t execution_timeout_seconds;
+	const idx_t result_lease_seconds;
+	atomic<idx_t> serialized_bytes {0};
+	const int64_t started_at_us;
+	atomic<int64_t> last_activity_at_us;
 
 	//! A payload the stream keeps, header written, so a re-serve sends the same bytes again.
 	struct RetainedPayload {
@@ -130,6 +155,8 @@ struct QuackResultStream {
 	}
 
 private:
+	static int64_t SteadyNowMicros();
+	static bool ElapsedAtLeastSeconds(int64_t since_us, idx_t seconds);
 	mutex bind_lock;
 	std::condition_variable bind_cv;
 	bool bound = false;

@@ -13,6 +13,46 @@
 
 namespace duckdb {
 
+int64_t QuackResultStream::SteadyNowMicros() {
+	return duration_cast<std::chrono::microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool QuackResultStream::ElapsedAtLeastSeconds(int64_t since_us, idx_t seconds) {
+	if (seconds == 0) {
+		return false;
+	}
+	auto elapsed_us = SteadyNowMicros() - since_us;
+	return elapsed_us >= 0 && NumericCast<uint64_t>(elapsed_us) / 1000000ULL >= seconds;
+}
+
+bool QuackResultStream::TryAccountSerializedBytes(idx_t bytes) {
+	if (result_max_bytes == 0) {
+		return true;
+	}
+	auto accounted = serialized_bytes.load(std::memory_order_relaxed);
+	while (true) {
+		if (accounted > result_max_bytes || bytes > result_max_bytes - accounted) {
+			return false;
+		}
+		if (serialized_bytes.compare_exchange_weak(accounted, accounted + bytes, std::memory_order_relaxed,
+		                                            std::memory_order_relaxed)) {
+			return true;
+		}
+	}
+}
+
+void QuackResultStream::Touch() {
+	last_activity_at_us.store(SteadyNowMicros(), std::memory_order_relaxed);
+}
+
+bool QuackResultStream::ExecutionExpired() const {
+	return ElapsedAtLeastSeconds(started_at_us, execution_timeout_seconds);
+}
+
+bool QuackResultStream::LeaseExpired() const {
+	return ElapsedAtLeastSeconds(last_activity_at_us.load(std::memory_order_relaxed), result_lease_seconds);
+}
+
 //===--------------------------------------------------------------------===//
 // Fetch-buffer emitter
 //===--------------------------------------------------------------------===//
@@ -24,12 +64,19 @@ struct QuackPreparedFetchBatch : public QuackPreparedBatch {
 //! The accumulation buffer IS the wire body: the FETCH handler writes the header and replies.
 class QuackFetchFragmentBuilder : public QuackFragmentBuilder {
 public:
-	explicit QuackFetchFragmentBuilder(idx_t size_hint) : writer(make_uniq<QuackChunkPayloadWriter>(size_hint)) {
+	explicit QuackFetchFragmentBuilder(shared_ptr<QuackResultStream> stream_p, idx_t size_hint)
+	    : stream(std::move(stream_p)), writer(make_uniq<QuackChunkPayloadWriter>(size_hint)) {
 	}
 
 	void Append(ClientContext &context, DataChunk &chunk) override {
 		rows += chunk.size();
-		stager.Append(chunk, [&](DataChunk &full) { writer->AppendChunk(full); });
+		stager.Append(chunk, [&](DataChunk &full) {
+			auto before = writer->SizeBytes();
+			writer->AppendChunk(full);
+			if (!stream->TryAccountSerializedBytes(writer->SizeBytes() - before)) {
+				throw InvalidInputException("Result exceeds quack_result_max_bytes (%llu bytes)", stream->result_max_bytes);
+			}
+		});
 	}
 
 	idx_t SizeBytes() const override {
@@ -52,6 +99,7 @@ public:
 	}
 
 private:
+	shared_ptr<QuackResultStream> stream;
 	unique_ptr<QuackChunkPayloadWriter> writer;
 	QuackChunkStager stager;
 	idx_t rows = 0;
@@ -66,7 +114,7 @@ public:
 	}
 
 	unique_ptr<QuackFragmentBuilder> OpenFragment(ClientContext &context, idx_t size_hint) override {
-		return make_uniq<QuackFetchFragmentBuilder>(size_hint);
+		return make_uniq<QuackFetchFragmentBuilder>(stream, size_hint);
 	}
 
 	//! NO_CAPACITY leaves the batch with the caller. A retry pushes the same batch again, which is

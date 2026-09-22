@@ -265,3 +265,14 @@ reduce per-chunk overhead. Tune with:
 | `quack_fetch_batch_bytes`   | UBIGINT | `4194304`    | Max estimated payload bytes per FETCH response (4 MiB). |
 
 A FETCH returns as soon as either limit is hit.
+
+### Result lifecycle limits (server-side)
+
+| Setting | Type | Default | Description |
+|---|---:|---:|---|
+| `quack_result_max_bytes` | UBIGINT | `8388608` | Cumulative serialized result bytes across PREPARE and FETCH (`0` disables the cap). |
+| `quack_execution_timeout` | UBIGINT | `30` | Active execution budget in seconds for the same result across PREPARE and FETCH (`0` disables it). Expiry interrupts an executing statement and reclaims the result. |
+| `quack_result_lease` | UBIGINT | `300` | Idle, unconsumed-result lease in seconds (`0` disables it). Expiry closes the result ID; it is separate from execution time. |
+
+These are application-result limits. They do not configure HTTP socket request timeouts, HTTP keep-alive
+timeouts (`quack_server_keep_alive_timeout`), worker admission, or the client/server heartbeat lease.

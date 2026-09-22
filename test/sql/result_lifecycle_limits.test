@@ -1,0 +1,95 @@
+# name: test/sql/result_lifecycle_limits.test
+# description: result bytes, execution budget, and abandoned-result lease are independent server-side lifecycle limits
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+CREATE TABLE lifecycle_big AS SELECT range AS i, repeat('x', 1024) AS pad FROM range(100000);
+
+statement ok
+CREATE SECRET (TYPE quack, TOKEN 'asdf');
+
+# The byte budget is cumulative serialized result payload, not a per-FETCH or final-row estimate.
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_result_max_bytes = 4096;
+
+statement error
+SELECT * FROM quack_query({server}, 'SELECT * FROM lifecycle_big', token=>'asdf');
+----
+Result exceeds quack_result_max_bytes (4096 bytes)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_result_max_bytes = 0;
+
+# A deadline interrupts a statement still executing, rather than waiting for a FETCH handler.
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_execution_timeout = 1;
+
+statement error
+SELECT * FROM quack_query({server}, 'SELECT sleep_ms(2000)', token=>'asdf');
+----
+Result execution time limit expired
+
+# PREPARE starts the same budget that FETCH consumes; idling after an inline batch cannot restart it.
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_target_batch_bytes = 65536;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_prepare_inline_rows = 1;
+
+statement ok
+PREPARE deadline_fetch AS SELECT count(*) FROM quack_query({server}, 'SELECT * FROM lifecycle_big', token=>'asdf');
+
+sleep 2 seconds
+
+statement error
+EXECUTE deadline_fetch;
+----
+Result execution time limit expired
+
+statement ok
+DEALLOCATE deadline_fetch;
+
+# The abandoned-result lease is distinct from execution time: a disabled execution budget still
+# reclaims an idle result, marks it cancelled, and makes its now-closed ID fail loudly.
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_execution_timeout = 0;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_result_lease = 1;
+
+statement ok
+PREPARE leased_fetch AS SELECT count(*) FROM quack_query({server}, 'SELECT * FROM lifecycle_big', token=>'asdf');
+
+sleep 2 seconds
+
+query I quack_db:quack_server_con
+SELECT count(*) > 0 FROM quack_active_connections() WHERE state = 'cancelled';
+----
+true
+
+statement error
+EXECUTE leased_fetch;
+----
+Result lease expired
+
+statement ok
+DEALLOCATE leased_fetch;
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_result_lease;
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_execution_timeout;
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_prepare_inline_rows;
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_target_batch_bytes;
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_result_max_bytes;
+
+include test/template/quack_teardown.test_template

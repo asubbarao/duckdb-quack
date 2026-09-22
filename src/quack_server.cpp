@@ -80,10 +80,13 @@ static void AbortDetachedStatement(QuackConnection &connection, DetachedResultSt
 }
 
 //! Stop and join the connection's fetch collector. Call this WITHOUT the statement lock.
-static void AbortStatement(QuackConnection &connection, const string &reason) {
+static bool AbortStatement(QuackConnection &connection, const string &reason, QuackResultStream *expected = nullptr) {
 	DetachedResultStream detached;
 	{
 		lock_guard<mutex> guard(connection.statement.lock);
+		if (expected && connection.statement.stream.get() != expected) {
+			return false;
+		}
 		detached.stream = std::move(connection.statement.stream);
 		detached.thread = std::move(connection.statement.thread);
 		if (detached.stream) {
@@ -100,6 +103,7 @@ static void AbortStatement(QuackConnection &connection, const string &reason) {
 		}
 	}
 	AbortDetachedStatement(connection, std::move(detached), reason);
+	return true;
 }
 
 //! Update the cache with what its stream holds. Drops the cache when the result grows past
@@ -178,7 +182,12 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 				if (!writer) {
 					writer = make_uniq<QuackChunkPayloadWriter>(0);
 				}
+				auto before = writer->SizeBytes();
 				writer->AppendChunk(*chunk);
+				if (!stream->TryAccountSerializedBytes(writer->SizeBytes() - before)) {
+					throw InvalidInputException("Result exceeds quack_result_max_bytes (%llu bytes)",
+					                            stream->result_max_bytes);
+				}
 				rows += chunk->size();
 			}
 			if (writer) {
@@ -218,9 +227,59 @@ QuackServer::QuackServer(ClientContext &context_p, const QuackUri &uri_p, const 
     : db_ptr(context_p.db), uri(uri_p), token(token_p) {
 	ValidateToken(token);
 	server_hmac_key = QuackRandomToken(*context_p.db);
+	lifecycle_worker.Start([] { return milliseconds(100); }, [this] { SweepExpiredResults(); });
 }
 
 QuackServer::~QuackServer() {
+	lifecycle_worker.Stop();
+}
+
+void QuackServer::SweepExpiredResults() {
+	auto db = db_ptr.lock();
+	if (!db) {
+		return;
+	}
+	SweepExpiredCaches(*db);
+	vector<shared_ptr<QuackConnection>> connections;
+	{
+		std::lock_guard<std::mutex> lock(active_connections_mutex);
+		connections.reserve(active_connections.size());
+		for (auto &[id, connection] : active_connections) {
+			connections.push_back(connection);
+		}
+	}
+	vector<unique_ptr<QuackResultCache>> doomed;
+	for (auto &connection : connections) {
+		shared_ptr<QuackResultStream> stream;
+		hugeint_t uuid;
+		{
+			lock_guard<mutex> lock(connection->statement.lock);
+			stream = connection->statement.stream;
+			uuid = connection->statement.uuid;
+		}
+		if (!stream) {
+			continue;
+		}
+		const char *reason = nullptr;
+		if (stream->ExecutionExpired()) {
+			reason = "Result execution time limit expired";
+		} else if (stream->LeaseExpired()) {
+			reason = "Result lease expired";
+		}
+		if (!reason || !AbortStatement(*connection, reason, stream.get())) {
+			continue;
+		}
+		std::unique_lock<std::mutex> lock(connection->lock);
+		if (connection->query_uuid == uuid) {
+			connection->query_state = QuackQueryState::CANCELLED;
+			connection->sql_query = "";
+		}
+		if (connection->result_cache && connection->result_cache->stream.get() == stream.get()) {
+			doomed.push_back(std::move(connection->result_cache));
+			connection->ClearResultCache();
+		}
+	}
+	DestroyCachesDetached(std::move(doomed));
 }
 
 void QuackServer::CleanupExpiredConnection(QuackConnection &connection) {
@@ -678,7 +737,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			connection.query_uuid = prepare_request_message.QueryUUID();
 		}
 
-		auto stream = make_shared_ptr<QuackResultStream>();
+		auto stream = make_shared_ptr<QuackResultStream>(
+		    QuackGetUBigintSetting(db, "quack_result_max_bytes", 8ULL * 1024ULL * 1024ULL),
+		    QuackGetUBigintSetting(db, "quack_execution_timeout", 30),
+		    QuackGetUBigintSetting(db, "quack_result_lease", 300));
 		// One buffer exists for each connection, so a fixed size does not suit every server. Core
 		// also sizes an optional buffer at a quarter of the memory limit. 0 still means no limit.
 		auto producer_bytes =
@@ -772,6 +834,7 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			stream->buffer.WaitForBatch(consumed + 1);
 		}
 		stream->prepare_batches = consumed;
+		stream->Touch();
 		if (retain_result) {
 			// Created for every cached client query, also one with no rows. An empty result then
 			// reports 0, and not "nothing cached".
@@ -814,6 +877,33 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		if (!stream || stream_uuid != fetch_request_message.uuid) {
 			return make_uniq<ErrorResponse>("Result has been closed");
 		}
+		if (stream->ExecutionExpired()) {
+			if (AbortStatement(connection, "Result execution time limit expired", stream.get())) {
+				std::unique_lock<std::mutex> lock(connection.lock);
+				if (connection.query_uuid == stream_uuid) {
+					connection.query_state = QuackQueryState::CANCELLED;
+					connection.sql_query = "";
+				}
+				if (connection.result_cache && connection.result_cache->stream.get() == stream.get()) {
+					connection.ClearResultCache();
+				}
+			}
+			return make_uniq<ErrorResponse>("Result execution time limit expired");
+		}
+		if (stream->LeaseExpired()) {
+			if (AbortStatement(connection, "Result lease expired", stream.get())) {
+				std::unique_lock<std::mutex> lock(connection.lock);
+				if (connection.query_uuid == stream_uuid) {
+					connection.query_state = QuackQueryState::CANCELLED;
+					connection.sql_query = "";
+				}
+				if (connection.result_cache && connection.result_cache->stream.get() == stream.get()) {
+					connection.ClearResultCache();
+				}
+			}
+			return make_uniq<ErrorResponse>("Result lease expired");
+		}
+		stream->Touch();
 		if (fetch_request_message.batch_index == 0) {
 			return make_uniq<ErrorResponse>("FETCH_REQUEST is missing its batch index");
 		}
