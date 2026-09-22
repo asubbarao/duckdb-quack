@@ -22,6 +22,14 @@ class EncryptionState;
 
 enum class QuackQueryState : uint8_t { IDLE, ACTIVE, FINISHED, CANCELLED };
 
+//! HTTP admission and transport defaults. These are read when quack_serve starts
+//! a listener; changing them does not affect an already-running server.
+static constexpr idx_t QUACK_SERVER_WORKER_THREADS_DEFAULT = 8;
+static constexpr idx_t QUACK_SERVER_MAX_PENDING_REQUESTS_DEFAULT = 16;
+static constexpr idx_t QUACK_SERVER_PAYLOAD_MAX_LENGTH_DEFAULT = 8ULL * 1024 * 1024;
+static constexpr idx_t QUACK_SERVER_READ_TIMEOUT_DEFAULT = 30;
+static constexpr idx_t QUACK_SERVER_WRITE_TIMEOUT_DEFAULT = 30;
+
 struct QuackConnection {
 	explicit QuackConnection(string session_id_p);
 	~QuackConnection();

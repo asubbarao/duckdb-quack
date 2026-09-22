@@ -158,6 +158,24 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value("quack_check_token"), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("quack_authorization_function", "Name of a callback function for authorization",
 	                          LogicalType::VARCHAR, Value("quack_nop_authorization"), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_worker_threads",
+	                          "Maximum concurrent HTTP connections handled by the RPC server",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_WORKER_THREADS_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_max_pending_requests",
+	                          "Maximum accepted HTTP connections waiting for a worker; excess connections are refused",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_MAX_PENDING_REQUESTS_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_payload_max_length",
+	                          "Maximum HTTP request body in bytes; larger bodies receive HTTP 413",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_PAYLOAD_MAX_LENGTH_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_read_timeout", "Seconds allowed while reading one HTTP request",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_READ_TIMEOUT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_write_timeout", "Seconds allowed while writing one HTTP response",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_WRITE_TIMEOUT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
 
 	config.AddExtensionOption("quack_fetch_batch_chunks", "Maximum number of DataChunks returned per FETCH response",
 	                          LogicalType::UBIGINT, Value::UBIGINT(12));

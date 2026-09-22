@@ -1,0 +1,38 @@
+# name: test/sql/http_admission_settings.test
+# description: HTTP admission and transport settings are registered with the documented defaults and are configurable.
+# group: [sql]
+
+require quack
+
+query IIIII
+SELECT current_setting('quack_server_worker_threads')::UBIGINT,
+       current_setting('quack_server_max_pending_requests')::UBIGINT,
+       current_setting('quack_server_payload_max_length')::UBIGINT,
+       current_setting('quack_server_read_timeout')::UBIGINT,
+       current_setting('quack_server_write_timeout')::UBIGINT;
+----
+8	16	8388608	30	30
+
+statement ok
+SET quack_server_worker_threads = 2;
+
+statement ok
+SET quack_server_max_pending_requests = 3;
+
+statement ok
+SET quack_server_payload_max_length = 4096;
+
+statement ok
+SET quack_server_read_timeout = 4;
+
+statement ok
+SET quack_server_write_timeout = 5;
+
+query IIIII
+SELECT current_setting('quack_server_worker_threads')::UBIGINT,
+       current_setting('quack_server_max_pending_requests')::UBIGINT,
+       current_setting('quack_server_payload_max_length')::UBIGINT,
+       current_setting('quack_server_read_timeout')::UBIGINT,
+       current_setting('quack_server_write_timeout')::UBIGINT;
+----
+2	3	4096	4	5

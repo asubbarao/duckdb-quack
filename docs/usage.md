@@ -239,6 +239,30 @@ All settings are regular DuckDB session/global options. Set with
 You can plug in your own auth by creating any scalar function with the
 expected signature and pointing the setting at it.
 
+### HTTP admission and transport
+
+These global settings are read when `quack_serve` starts a listener. Requests
+that exceed the worker-plus-pending admission budget are refused rather than
+queued without bound. Malformed HTTP requests receive a 400 response and
+request bodies larger than the payload limit receive 413.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `quack_server_worker_threads` | UBIGINT | `8` | Maximum concurrent HTTP connections handled by the server. |
+| `quack_server_max_pending_requests` | UBIGINT | `16` | Accepted connections waiting for a worker; excess connections are refused. |
+| `quack_server_payload_max_length` | UBIGINT | `8388608` | Maximum HTTP request body in bytes. |
+| `quack_server_read_timeout` | UBIGINT | `30` | Seconds allowed while reading one HTTP request. |
+| `quack_server_write_timeout` | UBIGINT | `30` | Seconds allowed while writing one HTTP response. |
+
+The focused local admission probe is `scripts/test_http_admission.py`; run it
+after building this worktree with:
+
+```bash
+python3 scripts/test_http_admission.py \
+  --duckdb build/release/duckdb \
+  --extension build/release/extension/quack/quack.duckdb_extension
+```
+
 ### FETCH batching (server-side)
 
 The server batches multiple `DataChunk`s into each `FETCH` response to

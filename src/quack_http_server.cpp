@@ -1,4 +1,6 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 
 #include "quack_server.hpp"
 #include "quack_message.hpp"
@@ -56,16 +58,35 @@ HttpQuackServer::HttpQuackServer(ClientContext &context_p, const QuackUri &uri_p
     : QuackServer(context_p, uri_p, token_p) {
 	server = make_uniq<duckdb_httplib::Server>();
 
-	// Each keep-alive connection holds a server thread for its lifetime.
-	// We need enough threads to handle all concurrent keep-alive connections
-	// (catalog clients + scan thread clients) simultaneously, otherwise requests
-	// from scan thread clients can deadlock waiting for threads held by the
-	// catalog clients that are in turn waiting for the scan to complete.
-	server->new_task_queue = [] {
-		return new duckdb_httplib::ThreadPool(128);
+	auto &db_config = DBConfig::GetConfig(*context_p.db);
+	Value worker_threads_val = Value::UBIGINT(QUACK_SERVER_WORKER_THREADS_DEFAULT);
+	db_config.TryGetCurrentSetting("quack_server_worker_threads", worker_threads_val);
+	auto worker_threads = MaxValue<idx_t>(1, worker_threads_val.GetValue<idx_t>());
+	Value max_pending_requests_val = Value::UBIGINT(QUACK_SERVER_MAX_PENDING_REQUESTS_DEFAULT);
+	db_config.TryGetCurrentSetting("quack_server_max_pending_requests", max_pending_requests_val);
+	auto max_pending_requests = MaxValue<idx_t>(1, max_pending_requests_val.GetValue<idx_t>());
+	Value payload_max_length_val = Value::UBIGINT(QUACK_SERVER_PAYLOAD_MAX_LENGTH_DEFAULT);
+	db_config.TryGetCurrentSetting("quack_server_payload_max_length", payload_max_length_val);
+	auto payload_max_length = MaxValue<idx_t>(1, payload_max_length_val.GetValue<idx_t>());
+	Value read_timeout_val = Value::UBIGINT(QUACK_SERVER_READ_TIMEOUT_DEFAULT);
+	db_config.TryGetCurrentSetting("quack_server_read_timeout", read_timeout_val);
+	auto read_timeout = MaxValue<idx_t>(1, read_timeout_val.GetValue<idx_t>());
+	Value write_timeout_val = Value::UBIGINT(QUACK_SERVER_WRITE_TIMEOUT_DEFAULT);
+	db_config.TryGetCurrentSetting("quack_server_write_timeout", write_timeout_val);
+	auto write_timeout = MaxValue<idx_t>(1, write_timeout_val.GetValue<idx_t>());
+
+	// cpp-httplib assigns one task to each accepted connection, including its
+	// keep-alive lifetime. Bound both the worker count and queued connections so
+	// overload sheds work instead of growing threads or an unbounded queue.
+	server->new_task_queue = [worker_threads, max_pending_requests] {
+		return new duckdb_httplib::ThreadPool(static_cast<size_t>(worker_threads),
+		                                      static_cast<size_t>(max_pending_requests));
 	};
 	server->set_keep_alive_max_count(128);
 	server->set_keep_alive_timeout(10);
+	server->set_read_timeout(NumericCast<time_t>(read_timeout));
+	server->set_write_timeout(NumericCast<time_t>(write_timeout));
+	server->set_payload_max_length(static_cast<size_t>(payload_max_length));
 	server->set_tcp_nodelay(true);
 
 	server->Get("/", [=](const duckdb_httplib::Request &, duckdb_httplib::Response &res) {
