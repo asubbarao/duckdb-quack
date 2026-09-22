@@ -112,6 +112,16 @@ struct QuackConnectionSnapshot {
 
 enum class QuackServerState { UNINITIALIZED, WAITING_TO_START, RUNNING, CLOSED };
 
+static constexpr idx_t QUACK_SERVER_WORKER_THREADS_DEFAULT = 8;
+static constexpr idx_t QUACK_SERVER_MAX_PENDING_REQUESTS_DEFAULT = 16;
+static constexpr idx_t QUACK_SERVER_PAYLOAD_MAX_LENGTH_DEFAULT = 8ULL * 1024 * 1024;
+static constexpr idx_t QUACK_SERVER_KEEP_ALIVE_MAX_COUNT_DEFAULT = 1ULL << 20;
+static constexpr idx_t QUACK_SERVER_KEEP_ALIVE_TIMEOUT_DEFAULT = 300;
+static constexpr idx_t QUACK_SERVER_READ_TIMEOUT_DEFAULT = 30;
+static constexpr idx_t QUACK_SERVER_WRITE_TIMEOUT_DEFAULT = 30;
+//! Zero leaves the operating-system socket buffer size unchanged.
+static constexpr idx_t QUACK_SERVER_SOCKET_BUFFER_SIZE_DEFAULT = 0;
+
 struct CacheExpiryEntry {
 	timestamp_t served_at;
 	string session_id;

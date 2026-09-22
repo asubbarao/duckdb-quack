@@ -254,6 +254,22 @@ All settings are regular DuckDB session/global options. Set with
 You can plug in your own auth by creating any scalar function with the
 expected signature and pointing the setting at it.
 
+### HTTP admission and transport
+
+These global settings are read when `quack_serve` starts the listener:
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `quack_server_worker_threads` | UBIGINT | `8` | Maximum concurrent HTTP connections handled by the server. |
+| `quack_server_max_pending_requests` | UBIGINT | `16` | Accepted connections waiting for a worker; excess connections are refused. |
+| `quack_server_payload_max_length` | UBIGINT | `8388608` | Maximum HTTP request body in bytes; larger bodies receive HTTP 413. |
+| `quack_server_keep_alive_max_count` | UBIGINT | `1048576` | Maximum requests served on one keep-alive connection. |
+| `quack_server_keep_alive_timeout` | UBIGINT | `300` | Seconds an idle keep-alive connection is kept open. |
+| `quack_server_read_timeout` | UBIGINT | `30` | Seconds allowed while reading one HTTP request. |
+| `quack_server_write_timeout` | UBIGINT | `30` | Seconds allowed while writing one HTTP response. |
+| `quack_server_socket_receive_buffer_bytes` | UBIGINT | `0` | `SO_RCVBUF` for the listening socket; zero keeps the OS default. |
+| `quack_server_socket_send_buffer_bytes` | UBIGINT | `0` | `SO_SNDBUF` for the listening socket; zero keeps the OS default. |
+
 ### FETCH batching (server-side)
 
 The server batches multiple `DataChunk`s into each `FETCH` response to

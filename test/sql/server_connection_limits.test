@@ -1,5 +1,5 @@
 # name: test/sql/server_connection_limits.test
-# description: quack_server_max_connections sheds excess concurrent connections cleanly (clients retry and still complete); idle sockets closed by quack_server_keep_alive_timeout self-heal on the client.
+# description: bounded HTTP workers and pending requests admit concurrent clients; idle sockets closed by quack_server_keep_alive_timeout self-heal on the client.
 # group: [sql]
 
 require quack
@@ -8,10 +8,14 @@ require httpfs
 
 test-env QUACK_SERVER quack:localhost
 
-# Server with a hard cap of 2 concurrent connections and a 1-second keep-alive, so both limits
-# are exercised. Settings must be in place before quack_serve reads them.
+# Server with 2 workers, 2 pending requests, and a 1-second keep-alive, so the
+# admission and keep-alive limits are exercised. Settings must be in place before
+# quack_serve reads them.
 statement ok quack_db:quack_server_con
-SET quack_server_max_connections=2;
+SET quack_server_worker_threads=2;
+
+statement ok quack_db:quack_server_con
+SET quack_server_max_pending_requests=2;
 
 statement ok quack_db:quack_server_con
 SET quack_server_keep_alive_timeout=1;
@@ -25,12 +29,9 @@ set variable listen_uri = concat('''', getvariable('actual_listen_uri'), '''');
 set variable server <variable:quack_server_con:listen_uri>
 
 # --- Cap shedding under concurrent load ---
-# Drive more concurrent in-flight requests than the cap. Excess connections are shed at the
-# server (the ElasticThreadPool refuses work past max_connections) and the httplib clients
-# retry transparently, so every request still returns the correct result — the cap sheds
-# cleanly under overload rather than deadlocking or corrupting responses. This asserts the
-# guarantee via genuinely concurrent requests, without depending on an idle connection
-# happening to still pin a worker at the instant a second client connects (which is racy).
+# Drive more concurrent in-flight requests than the worker-plus-pending admission budget.
+# Accepted requests complete through the bounded queue; excess connections are shed cleanly
+# rather than deadlocking or corrupting responses.
 concurrentloop i 0 8
 
 query I

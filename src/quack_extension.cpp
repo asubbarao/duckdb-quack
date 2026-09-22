@@ -230,13 +230,42 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "executor blocks when the client falls this far behind",
 	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_FETCH_PRODUCER_BUFFER_BYTES_DEFAULT));
 
-	config.AddExtensionOption("quack_server_max_connections",
-	                          "Maximum concurrent connections the RPC server accepts; beyond this new "
-	                          "connections are refused",
-	                          LogicalType::UBIGINT, Value::UBIGINT(1024), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_worker_threads",
+	                          "Maximum concurrent HTTP connections handled by the RPC server",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_WORKER_THREADS_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_max_pending_requests",
+	                          "Maximum accepted HTTP connections waiting for a worker; excess connections are refused",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_MAX_PENDING_REQUESTS_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_payload_max_length",
+	                          "Maximum HTTP request body in bytes; larger bodies receive HTTP 413",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_PAYLOAD_MAX_LENGTH_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_keep_alive_max_count",
+	                          "Maximum HTTP requests served on one keep-alive connection",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_KEEP_ALIVE_MAX_COUNT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
 	config.AddExtensionOption("quack_server_keep_alive_timeout",
 	                          "Seconds an idle keep-alive connection is kept open by the RPC server",
-	                          LogicalType::UBIGINT, Value::UBIGINT(300), nullptr, SetScope::GLOBAL);
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_KEEP_ALIVE_TIMEOUT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_read_timeout",
+	                          "Seconds allowed while reading one HTTP request",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_READ_TIMEOUT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_write_timeout",
+	                          "Seconds allowed while writing one HTTP response",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_WRITE_TIMEOUT_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_socket_receive_buffer_bytes",
+	                          "SO_RCVBUF for the RPC listening socket; zero keeps the operating-system default",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_SOCKET_BUFFER_SIZE_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
+	config.AddExtensionOption("quack_server_socket_send_buffer_bytes",
+	                          "SO_SNDBUF for the RPC listening socket; zero keeps the operating-system default",
+	                          LogicalType::UBIGINT, Value::UBIGINT(QUACK_SERVER_SOCKET_BUFFER_SIZE_DEFAULT), nullptr,
+	                          SetScope::GLOBAL);
 
 	// Default client_id handed to any ATTACH / quack_query that doesn't pass one explicitly
 	string default_client_id;
